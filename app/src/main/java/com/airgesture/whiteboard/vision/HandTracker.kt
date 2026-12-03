@@ -21,7 +21,7 @@ class HandTracker(
     private val onError: (String) -> Unit
 ) {
     companion object {
-        private const val TAG = "HandTracker"
+        private const val TAG = "AirGesture_Vision"
         private const val MODEL_ASSET = "hand_landmarker.task"
     }
 
@@ -29,6 +29,8 @@ class HandTracker(
     var mirrorHorizontal: Boolean = true
 
     private var handLandmarker: HandLandmarker? = null
+    private var lastLogMs: Long = 0L
+    private var frameCounter: Int = 0
 
     init {
         setupLandmarker(context)
@@ -49,12 +51,16 @@ class HandTracker(
                 .setMinHandPresenceConfidence(0.45f)
                 .setMinTrackingConfidence(0.45f)
                 .setResultListener { result, _ -> handleResult(result) }
-                .setErrorListener { e -> onError(e.message ?: "MediaPipe error") }
+                .setErrorListener { e ->
+                    Log.e(TAG, "MediaPipe runtime error: ${e.message}", e)
+                    onError(e.message ?: "MediaPipe error")
+                }
                 .build()
 
             handLandmarker = HandLandmarker.createFromOptions(context, options)
+            Log.i(TAG, "[INIT] HandLandmarker initialized with GPU delegate")
         } catch (e: Exception) {
-            Log.w(TAG, "GPU delegate failed, falling back to CPU: ${e.message}")
+            Log.w(TAG, "[INIT] GPU delegate failed, falling back to CPU: ${e.message}")
             try {
                 val cpuOptions = HandLandmarker.HandLandmarkerOptions.builder()
                     .setBaseOptions(
@@ -66,10 +72,15 @@ class HandTracker(
                     .setRunningMode(RunningMode.LIVE_STREAM)
                     .setNumHands(2)
                     .setResultListener { result, _ -> handleResult(result) }
-                    .setErrorListener { err -> onError(err.message ?: "MediaPipe error") }
+                    .setErrorListener { err ->
+                        Log.e(TAG, "MediaPipe CPU error: ${err.message}", err)
+                        onError(err.message ?: "MediaPipe error")
+                    }
                     .build()
                 handLandmarker = HandLandmarker.createFromOptions(context, cpuOptions)
+                Log.i(TAG, "[INIT] HandLandmarker initialized with CPU delegate")
             } catch (ex: Exception) {
+                Log.e(TAG, "[INIT] HandLandmarker failed: ${ex.message}", ex)
                 onError("Missing assets/$MODEL_ASSET: ${ex.message}")
             }
         }
@@ -101,6 +112,8 @@ class HandTracker(
     }
 
     private fun handleResult(result: HandLandmarkerResult) {
+        val now = SystemClock.uptimeMillis()
+        frameCounter++
         val observations = result.landmarks().mapNotNull { lm ->
             if (lm.size < 10) return@mapNotNull null
             val wrist = lm[0]
@@ -118,7 +131,16 @@ class HandTracker(
                 pinchRatio = pinchDist / palmSize
             )
         }
-        onHandsDetected(observations, SystemClock.uptimeMillis())
+
+        if (now - lastLogMs >= 500L) {
+            val summary = observations.mapIndexed { idx, h ->
+                "H$idx(x=${"%.2f".format(h.cursorX)},y=${"%.2f".format(h.cursorY)},pinch=${"%.2f".format(h.pinchRatio)})"
+            }.joinToString(" ")
+            Log.d(TAG, "[HANDS] count=${observations.size} frames=$frameCounter $summary")
+            lastLogMs = now
+        }
+
+        onHandsDetected(observations, now)
     }
 
     fun close() {

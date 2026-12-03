@@ -36,6 +36,16 @@ Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeReleaseAll(JNIEnv
     }
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeGetTxFrameCount(JNIEnv*, jobject) {
+    return gInjector ? static_cast<jlong>(gInjector->getTxFrameCount()) : 0L;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeGetLastErrno(JNIEnv*, jobject) {
+    return gInjector ? static_cast<jint>(gInjector->getLastErrno()) : -1;
+}
+
 JNIEXPORT void JNICALL
 Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeDestroy(JNIEnv*, jobject) {
     if (gInjector) {

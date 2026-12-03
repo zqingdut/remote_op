@@ -6,7 +6,7 @@ import java.io.File
 class NativeTouchInjector {
 
     companion object {
-        private const val TAG = "NativeTouchInjector"
+        private const val TAG = "AirGesture_Touch"
 
         init {
             System.loadLibrary("uinput_touch")
@@ -14,42 +14,57 @@ class NativeTouchInjector {
 
         fun ensureUinputPermission(): Boolean {
             val uinput = File("/dev/uinput")
+            Log.i(TAG, "[PERM] /dev/uinput exists=${uinput.exists()} canWrite=${uinput.canWrite()}")
             if (uinput.canWrite()) return true
             return try {
-                val proc = Runtime.getRuntime().exec(arrayOf("su", "-c", "chmod 666 /dev/uinput"))
-                proc.waitFor() == 0 && uinput.canWrite()
+                // On rooted dev whiteboards, chmod + permissive SELinux allows untrusted_app to open /dev/uinput
+                val proc = Runtime.getRuntime().exec(
+                    arrayOf("su", "-c", "chmod 666 /dev/uinput && setenforce 0")
+                )
+                val code = proc.waitFor()
+                val ok = uinput.canWrite()
+                Log.i(TAG, "[PERM] su grant exitCode=$code canWriteAfter=$ok")
+                ok
             } catch (e: Exception) {
-                Log.w(TAG, "Root permission grant failed: ${e.message}")
+                Log.w(TAG, "[PERM] Root permission grant failed: ${e.message}")
                 false
             }
         }
     }
 
-    private var initialized = false
+    var isReady: Boolean = false
+        private set
 
     fun start(): Boolean {
-        if (initialized) return true
-        ensureUinputPermission()
-        initialized = nativeInit()
-        return initialized
+        if (isReady) return true
+        val permOk = ensureUinputPermission()
+        isReady = nativeInit()
+        Log.i(TAG, "[START] permOk=$permOk nativeInit=$isReady lastErrno=${getLastErrno()}")
+        return isReady
     }
 
     fun sendSingleTouch(down: Boolean, normX: Float, normY: Float) {
-        if (initialized) nativeUpdateSingleTouch(down, normX, normY)
+        if (!isReady) return
+        nativeUpdateSingleTouch(down, normX, normY)
     }
 
     fun sendTwoFingerTouch(down: Boolean, x0: Float, y0: Float, x1: Float, y1: Float) {
-        if (initialized) nativeUpdateTwoFingerTouch(down, x0, y0, x1, y1)
+        if (!isReady) return
+        nativeUpdateTwoFingerTouch(down, x0, y0, x1, y1)
     }
 
     fun releaseAll() {
-        if (initialized) nativeReleaseAll()
+        if (isReady) nativeReleaseAll()
     }
 
+    fun getTxFrameCount(): Long = if (isReady) nativeGetTxFrameCount() else 0L
+
+    fun getLastErrno(): Int = nativeGetLastErrno()
+
     fun stop() {
-        if (initialized) {
+        if (isReady) {
             nativeDestroy()
-            initialized = false
+            isReady = false
         }
     }
 
@@ -59,5 +74,7 @@ class NativeTouchInjector {
         down: Boolean, x0: Float, y0: Float, x1: Float, y1: Float
     )
     private external fun nativeReleaseAll()
+    private external fun nativeGetTxFrameCount(): Long
+    private external fun nativeGetLastErrno(): Int
     private external fun nativeDestroy()
 }

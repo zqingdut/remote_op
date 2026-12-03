@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.util.Log
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -33,6 +34,7 @@ import java.util.concurrent.Executors
 class FloatingGestureService : LifecycleService() {
 
     companion object {
+        private const val TAG = "AirGesture_Service"
         private const val CHANNEL_ID = "air_gesture_overlay_channel"
         private const val NOTIF_ID = 1001
     }
@@ -41,6 +43,7 @@ class FloatingGestureService : LifecycleService() {
     private lateinit var panelView: View
     private lateinit var hudView: CursorHudView
     private lateinit var tvStatus: TextView
+    private lateinit var tvDebug: TextView
     private lateinit var btnToggle: Button
     private lateinit var previewView: PreviewView
 
@@ -51,6 +54,7 @@ class FloatingGestureService : LifecycleService() {
 
     @Volatile
     private var injectionEnabled = true
+    private var lastDispatchedPointerCount = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -61,30 +65,43 @@ class FloatingGestureService : LifecycleService() {
         setupFloatingPanel()
 
         val uinputReady = touchInjector.start()
-        tvStatus.text = if (uinputReady) "uinput 就绪 · 等待手势" else "无 /dev/uinput 权限（仅预览）"
+        Log.i(TAG, "[ON_CREATE] uinputReady=$uinputReady errno=${touchInjector.getLastErrno()}")
+        tvStatus.text = if (uinputReady) "uinput 就绪 · 等待手势" else "uinput 失败(errno=${touchInjector.getLastErrno()})"
+        tvDebug.text = if (uinputReady) "驱动: OK | tx: 0" else "驱动: 无权限(需Root/SELinux)"
 
         handTracker = HandTracker(
             context = this,
             onHandsDetected = { hands, ts ->
                 if (!injectionEnabled) {
-                    touchInjector.releaseAll()
+                    if (lastDispatchedPointerCount > 0) {
+                        touchInjector.releaseAll()
+                        lastDispatchedPointerCount = 0
+                    }
                     hudView.updateCommand(TouchCommand(GestureMode.IDLE, 0))
                     return@HandTracker
                 }
+
                 val cmd = stateMachine.process(hands, ts)
                 dispatchToDriver(cmd)
                 hudView.updateCommand(cmd)
+
+                val p0 = hands.getOrNull(0)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
+                val p1 = hands.getOrNull(1)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
+                val drvText = if (touchInjector.isReady) "OK tx:${touchInjector.getTxFrameCount()}" else "ERR(${touchInjector.getLastErrno()})"
+
                 panelView.post {
                     tvStatus.text = when (cmd.mode) {
                         GestureMode.IDLE -> "等待手势..."
                         GestureMode.HOVER -> "悬停定位"
                         GestureMode.PAN_ARMING -> "捏合蓄力..."
-                        GestureMode.PANNING -> "单指拖动中"
-                        GestureMode.ZOOMING -> "双指缩放中"
+                        GestureMode.PANNING -> "单指拖动中 (DOWN/MOVE)"
+                        GestureMode.ZOOMING -> "双指缩放中 (2P-MOVE)"
                     }
+                    tvDebug.text = "手:${hands.size} 捏:$p0/$p1 | $drvText"
                 }
             },
             onError = { err ->
+                Log.e(TAG, "[VISION_ERR] $err")
                 panelView.post { tvStatus.text = err }
             }
         )
@@ -93,6 +110,13 @@ class FloatingGestureService : LifecycleService() {
     }
 
     private fun dispatchToDriver(cmd: TouchCommand) {
+        if (cmd.pointerCount != lastDispatchedPointerCount) {
+            Log.i(
+                TAG,
+                "[DISPATCH] pointerCount $lastDispatchedPointerCount -> ${cmd.pointerCount} mode=${cmd.mode} uinputReady=${touchInjector.isReady}"
+            )
+            lastDispatchedPointerCount = cmd.pointerCount
+        }
         when (cmd.pointerCount) {
             1 -> touchInjector.sendSingleTouch(true, cmd.x0, cmd.y0)
             2 -> touchInjector.sendTwoFingerTouch(true, cmd.x0, cmd.y0, cmd.x1, cmd.y1)
@@ -117,6 +141,7 @@ class FloatingGestureService : LifecycleService() {
     private fun setupFloatingPanel() {
         panelView = LayoutInflater.from(this).inflate(R.layout.overlay_floating_panel, null)
         tvStatus = panelView.findViewById(R.id.tv_status)
+        tvDebug = panelView.findViewById(R.id.tv_debug)
         btnToggle = panelView.findViewById(R.id.btn_toggle)
         previewView = panelView.findViewById(R.id.preview_view)
         val btnClose: Button = panelView.findViewById(R.id.btn_close)
@@ -158,9 +183,11 @@ class FloatingGestureService : LifecycleService() {
 
         btnToggle.setOnClickListener {
             injectionEnabled = !injectionEnabled
+            Log.i(TAG, "[UI] injectionEnabled=$injectionEnabled")
             if (!injectionEnabled) {
                 stateMachine.reset()
                 touchInjector.releaseAll()
+                lastDispatchedPointerCount = 0
             }
             btnToggle.text = if (injectionEnabled) "暂停" else "恢复"
         }
@@ -197,6 +224,7 @@ class FloatingGestureService : LifecycleService() {
 
             cameraProvider.unbindAll()
             cameraProvider.bindToLifecycle(this, selector, preview, analysis)
+            Log.i(TAG, "[CAMERA] CameraX started successfully")
         }, ContextCompat.getMainExecutor(this))
     }
 

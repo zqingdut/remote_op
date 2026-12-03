@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="210dp"
+    android:layout_width="230dp"
     android:layout_height="wrap_content"
-    android:background="#D91E293B"
+    android:background="#E01E293B"
     android:orientation="vertical"
     android:padding="10dp">
 
@@ -16,6 +16,17 @@
         android:textColor="#F8FAFC"
         android:textSize="12sp"
         android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/tv_debug"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:text="驱动: 检测中..."
+        android:textColor="#93C5FD"
+        android:textSize="11sp" />
 
     <androidx.camera.view.PreviewView
         android:id="@+id/preview_view"

@@ -7,17 +7,21 @@
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <android/log.h>
 
 #define LOG_TAG "UinputTouch"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace airgesture {
 
 UinputTouchInjector::UinputTouchInjector() {
-    lastUpdateTime_ = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    lastUpdateTime_ = now;
+    lastMoveLogTime_ = now;
 }
 
 UinputTouchInjector::~UinputTouchInjector() {
@@ -29,12 +33,15 @@ bool UinputTouchInjector::init() {
 
     fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd_ < 0) {
-        LOGE("Failed to open /dev/uinput (errno=%d: %s)", errno, strerror(errno));
+        lastErrno_.store(errno);
+        LOGE("[INIT] open(/dev/uinput) FAILED: errno=%d (%s). Check root/chmod and SELinux (avc denied).",
+             errno, strerror(errno));
         return false;
     }
 
     ioctl(fd_, UI_SET_EVBIT, EV_KEY);
     ioctl(fd_, UI_SET_KEYBIT, BTN_TOUCH);
+    ioctl(fd_, UI_SET_KEYBIT, BTN_TOOL_FINGER);
     ioctl(fd_, UI_SET_EVBIT, EV_ABS);
     ioctl(fd_, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
 
@@ -43,6 +50,7 @@ bool UinputTouchInjector::init() {
     setupAbs(ABS_MT_POSITION_X, 0, kAxisMax);
     setupAbs(ABS_MT_POSITION_Y, 0, kAxisMax);
     setupAbs(ABS_MT_TOUCH_MAJOR, 0, 255);
+    setupAbs(ABS_MT_PRESSURE, 0, 255);
 
     struct uinput_setup usetup{};
     usetup.id.bustype = BUS_VIRTUAL;
@@ -51,23 +59,27 @@ bool UinputTouchInjector::init() {
     strncpy(usetup.name, "Virtual_AirGesture_Touch", UINPUT_MAX_NAME_SIZE - 1);
 
     if (ioctl(fd_, UI_DEV_SETUP, &usetup) < 0) {
-        LOGE("UI_DEV_SETUP failed: %s", strerror(errno));
+        lastErrno_.store(errno);
+        LOGE("[INIT] UI_DEV_SETUP failed: errno=%d (%s)", errno, strerror(errno));
         close(fd_);
         fd_ = -1;
         return false;
     }
 
     if (ioctl(fd_, UI_DEV_CREATE) < 0) {
-        LOGE("UI_DEV_CREATE failed: %s", strerror(errno));
+        lastErrno_.store(errno);
+        LOGE("[INIT] UI_DEV_CREATE failed: errno=%d (%s)", errno, strerror(errno));
         close(fd_);
         fd_ = -1;
         return false;
     }
 
+    lastErrno_.store(0);
     usleep(180 * 1000);
     running_.store(true);
     workerThread_ = std::thread(&UinputTouchInjector::workerLoop, this);
-    LOGI("Virtual_AirGesture_Touch created successfully");
+    LOGI("[INIT] Virtual_AirGesture_Touch created successfully (fd=%d, MT Protocol B, axis=0..%d)",
+         fd_, kAxisMax);
     return true;
 }
 
@@ -81,13 +93,28 @@ void UinputTouchInjector::destroy() {
         ioctl(fd_, UI_DEV_DESTROY);
         close(fd_);
         fd_ = -1;
-        LOGI("Virtual_AirGesture_Touch destroyed");
+        LOGI("[DESTROY] Virtual_AirGesture_Touch destroyed (total txFrames=%lld)",
+             static_cast<long long>(txFrameCount_.load()));
     }
 }
 
 void UinputTouchInjector::updateSingleTouch(bool down, float normX, float normY) {
     std::lock_guard<std::mutex> lock(mutex_);
     lastUpdateTime_ = std::chrono::steady_clock::now();
+
+    // If previously in 2-finger mode, cleanly release both before starting single-finger sequence
+    if (slots_[1].active && down) {
+        LOGI("[TOUCH_SEQ] Switching 2-finger -> 1-finger: releasing active zoom sequence first");
+        for (int i = kMaxSlots - 1; i >= 0; --i) {
+            if (slots_[i].active) {
+                sendFingerUp(i);
+                slots_[i].active = false;
+                slots_[i].targetActive = false;
+                sync();
+                usleep(16 * 1000);
+            }
+        }
+    }
 
     slots_[0].targetActive = down;
     slots_[0].targetX = std::clamp(normX, 0.0f, 1.0f);
@@ -102,6 +129,16 @@ void UinputTouchInjector::updateSingleTouch(bool down, float normX, float normY)
 void UinputTouchInjector::updateTwoFingerTouch(bool down, float x0, float y0, float x1, float y1) {
     std::lock_guard<std::mutex> lock(mutex_);
     lastUpdateTime_ = std::chrono::steady_clock::now();
+
+    // If previously in 1-finger mode, cleanly release slot 0 before starting 2-finger zoom sequence
+    if (slots_[0].active && !slots_[1].active && down) {
+        LOGI("[TOUCH_SEQ] Switching 1-finger -> 2-finger: releasing active pan sequence first");
+        sendFingerUp(0);
+        slots_[0].active = false;
+        slots_[0].targetActive = false;
+        sync();
+        usleep(16 * 1000);
+    }
 
     float coords[2][2] = {
         {std::clamp(x0, 0.0f, 1.0f), std::clamp(y0, 0.0f, 1.0f)},
@@ -121,20 +158,19 @@ void UinputTouchInjector::updateTwoFingerTouch(bool down, float x0, float y0, fl
 
 void UinputTouchInjector::releaseAll() {
     std::lock_guard<std::mutex> lock(mutex_);
-    bool dirty = false;
     for (int i = kMaxSlots - 1; i >= 0; --i) {
         slots_[i].targetActive = false;
         if (slots_[i].active) {
             sendFingerUp(i);
             slots_[i].active = false;
-            dirty = true;
+            sync();
+            if (i > 0) usleep(16 * 1000);
         }
     }
-    if (dirty) sync();
 }
 
 void UinputTouchInjector::workerLoop() {
-    constexpr auto kTick = std::chrono::microseconds(8333);
+    constexpr auto kTick = std::chrono::microseconds(8333); // 120Hz
     constexpr float kLerpAlpha = 0.42f;
 
     while (running_.load()) {
@@ -144,24 +180,45 @@ void UinputTouchInjector::workerLoop() {
             auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 frameStart - lastUpdateTime_).count();
 
+            // Watchdog: auto-release stuck touches if camera pipeline stalls > 180ms
             if (elapsedMs > kWatchdogMs) {
+                bool hadActive = false;
                 for (int i = 0; i < kMaxSlots; ++i) {
-                    slots_[i].targetActive = false;
+                    if (slots_[i].active || slots_[i].targetActive) {
+                        hadActive = true;
+                        slots_[i].targetActive = false;
+                    }
+                }
+                if (hadActive) {
+                    LOGW("[WATCHDOG] No hand update for %lldms -> forcing UP on all slots",
+                         static_cast<long long>(elapsedMs));
                 }
             }
 
-            bool dirty = false;
+            // 1. Handle DOWN sequence (Slot 0 -> 16ms gap -> Slot 1 for Android ScaleGestureDetector)
+            bool didDown = false;
             for (int i = 0; i < kMaxSlots; ++i) {
                 auto& s = slots_[i];
                 if (s.targetActive && !s.active) {
+                    if (didDown) {
+                        usleep(16 * 1000); // Ensure distinct event timestamp for ACTION_POINTER_DOWN
+                    }
                     s.currentX = s.targetX;
                     s.currentY = s.targetY;
-                    sendFingerDown(i, toAxis(s.currentX), toAxis(s.currentY));
+                    int32_t ax = toAxis(s.currentX);
+                    int32_t ay = toAxis(s.currentY);
+                    sendFingerDown(i, ax, ay);
                     s.active = true;
                     sync();
+                    didDown = true;
+                    LOGI("[TOUCH_SEQ] %s (slot=%d, norm=(%.3f,%.3f), axis=(%d,%d))",
+                         (i == 0 ? "ACTION_DOWN" : "ACTION_POINTER_DOWN"),
+                         i, s.currentX, s.currentY, ax, ay);
                 }
             }
 
+            // 2. Handle smooth MOVE sequence (both slots merged into one SYN_REPORT)
+            bool dirtyMove = false;
             for (int i = 0; i < kMaxSlots; ++i) {
                 auto& s = slots_[i];
                 if (s.targetActive && s.active) {
@@ -171,23 +228,45 @@ void UinputTouchInjector::workerLoop() {
                         s.currentX = nx;
                         s.currentY = ny;
                         sendFingerMove(i, toAxis(s.currentX), toAxis(s.currentY));
-                        dirty = true;
+                        dirtyMove = true;
+                    }
+                }
+            }
+            if (dirtyMove) {
+                sync();
+                auto moveLogElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    frameStart - lastMoveLogTime_).count();
+                if (moveLogElapsed >= 120) {
+                    lastMoveLogTime_ = frameStart;
+                    if (activeCount_ >= 2) {
+                        LOGI("[TOUCH_SEQ] ACTION_MOVE (2-finger) s0=(%.3f,%.3f) s1=(%.3f,%.3f) tx=%lld",
+                             slots_[0].currentX, slots_[0].currentY,
+                             slots_[1].currentX, slots_[1].currentY,
+                             static_cast<long long>(txFrameCount_.load()));
+                    } else {
+                        LOGI("[TOUCH_SEQ] ACTION_MOVE (1-finger) s0=(%.3f,%.3f) tx=%lld",
+                             slots_[0].currentX, slots_[0].currentY,
+                             static_cast<long long>(txFrameCount_.load()));
                     }
                 }
             }
 
+            // 3. Handle UP sequence (Slot 1 -> 16ms gap -> Slot 0)
+            bool didUp = false;
             for (int i = kMaxSlots - 1; i >= 0; --i) {
                 auto& s = slots_[i];
                 if (!s.targetActive && s.active) {
+                    if (didUp) {
+                        usleep(16 * 1000); // Ensure distinct event timestamp for ACTION_UP
+                    }
                     sendFingerUp(i);
                     s.active = false;
                     sync();
-                    dirty = false;
+                    didUp = true;
+                    LOGI("[TOUCH_SEQ] %s (slot=%d, remainingActive=%d)",
+                         (activeCount_ == 0 ? "ACTION_UP" : "ACTION_POINTER_UP"),
+                         i, activeCount_);
                 }
-            }
-
-            if (dirty) {
-                sync();
             }
         }
 
@@ -204,16 +283,26 @@ void UinputTouchInjector::setupAbs(uint16_t code, int32_t minVal, int32_t maxVal
     ioctl(fd_, UI_ABS_SETUP, &absSetup);
 }
 
-void UinputTouchInjector::emit(uint16_t type, uint16_t code, int32_t value) {
+bool UinputTouchInjector::emit(uint16_t type, uint16_t code, int32_t value) {
     struct input_event ie{};
+    gettimeofday(&ie.time, nullptr);
     ie.type = type;
     ie.code = code;
     ie.value = value;
-    write(fd_, &ie, sizeof(ie));
+    ssize_t written = write(fd_, &ie, sizeof(ie));
+    if (written != sizeof(ie)) {
+        lastErrno_.store(errno);
+        LOGE("[EMIT] write(/dev/uinput) failed: type=%u code=%u val=%d errno=%d (%s)",
+             type, code, value, errno, strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 void UinputTouchInjector::sync() {
-    emit(EV_SYN, SYN_REPORT, 0);
+    if (emit(EV_SYN, SYN_REPORT, 0)) {
+        txFrameCount_.fetch_add(1);
+    }
 }
 
 void UinputTouchInjector::sendFingerDown(int slot, int32_t x, int32_t y) {
@@ -223,8 +312,10 @@ void UinputTouchInjector::sendFingerDown(int slot, int32_t x, int32_t y) {
     emit(EV_ABS, ABS_MT_POSITION_X, x);
     emit(EV_ABS, ABS_MT_POSITION_Y, y);
     emit(EV_ABS, ABS_MT_TOUCH_MAJOR, 24);
+    emit(EV_ABS, ABS_MT_PRESSURE, 128);
     if (activeCount_ == 0) {
         emit(EV_KEY, BTN_TOUCH, 1);
+        emit(EV_KEY, BTN_TOOL_FINGER, 1);
     }
     activeCount_++;
 }
@@ -241,6 +332,7 @@ void UinputTouchInjector::sendFingerUp(int slot) {
     if (activeCount_ > 0) activeCount_--;
     if (activeCount_ == 0) {
         emit(EV_KEY, BTN_TOUCH, 0);
+        emit(EV_KEY, BTN_TOOL_FINGER, 0);
     }
 }
 
