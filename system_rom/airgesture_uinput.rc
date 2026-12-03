@@ -1,0 +1,4 @@
+# Example init.rc snippet for custom Android whiteboard ROMs
+on boot
+    chown system input /dev/uinput
+    chmod 0660 /dev/uinput

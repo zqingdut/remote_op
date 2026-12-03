@@ -1,0 +1,1 @@
+-keep class com.airgesture.whiteboard.touch.NativeTouchInjector { *; }

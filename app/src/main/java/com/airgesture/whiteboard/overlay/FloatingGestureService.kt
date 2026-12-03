@@ -1,0 +1,230 @@
+package com.airgesture.whiteboard.overlay
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.TextView
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import com.airgesture.whiteboard.R
+import com.airgesture.whiteboard.gesture.GestureMode
+import com.airgesture.whiteboard.gesture.GestureStateMachine
+import com.airgesture.whiteboard.gesture.TouchCommand
+import com.airgesture.whiteboard.touch.NativeTouchInjector
+import com.airgesture.whiteboard.vision.HandTracker
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+class FloatingGestureService : LifecycleService() {
+
+    companion object {
+        private const val CHANNEL_ID = "air_gesture_overlay_channel"
+        private const val NOTIF_ID = 1001
+    }
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var panelView: View
+    private lateinit var hudView: CursorHudView
+    private lateinit var tvStatus: TextView
+    private lateinit var btnToggle: Button
+    private lateinit var previewView: PreviewView
+
+    private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val touchInjector = NativeTouchInjector()
+    private val stateMachine = GestureStateMachine()
+    private var handTracker: HandTracker? = null
+
+    @Volatile
+    private var injectionEnabled = true
+
+    override fun onCreate() {
+        super.onCreate()
+        startForeground(NOTIF_ID, createNotification())
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        setupHudOverlay()
+        setupFloatingPanel()
+
+        val uinputReady = touchInjector.start()
+        tvStatus.text = if (uinputReady) "uinput 就绪 · 等待手势" else "无 /dev/uinput 权限（仅预览）"
+
+        handTracker = HandTracker(
+            context = this,
+            onHandsDetected = { hands, ts ->
+                if (!injectionEnabled) {
+                    touchInjector.releaseAll()
+                    hudView.updateCommand(TouchCommand(GestureMode.IDLE, 0))
+                    return@HandTracker
+                }
+                val cmd = stateMachine.process(hands, ts)
+                dispatchToDriver(cmd)
+                hudView.updateCommand(cmd)
+                panelView.post {
+                    tvStatus.text = when (cmd.mode) {
+                        GestureMode.IDLE -> "等待手势..."
+                        GestureMode.HOVER -> "悬停定位"
+                        GestureMode.PAN_ARMING -> "捏合蓄力..."
+                        GestureMode.PANNING -> "单指拖动中"
+                        GestureMode.ZOOMING -> "双指缩放中"
+                    }
+                }
+            },
+            onError = { err ->
+                panelView.post { tvStatus.text = err }
+            }
+        )
+
+        startCamera()
+    }
+
+    private fun dispatchToDriver(cmd: TouchCommand) {
+        when (cmd.pointerCount) {
+            1 -> touchInjector.sendSingleTouch(true, cmd.x0, cmd.y0)
+            2 -> touchInjector.sendTwoFingerTouch(true, cmd.x0, cmd.y0, cmd.x1, cmd.y1)
+            else -> touchInjector.releaseAll()
+        }
+    }
+
+    private fun setupHudOverlay() {
+        hudView = CursorHudView(this)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        windowManager.addView(hudView, params)
+    }
+
+    private fun setupFloatingPanel() {
+        panelView = LayoutInflater.from(this).inflate(R.layout.overlay_floating_panel, null)
+        tvStatus = panelView.findViewById(R.id.tv_status)
+        btnToggle = panelView.findViewById(R.id.btn_toggle)
+        previewView = panelView.findViewById(R.id.preview_view)
+        val btnClose: Button = panelView.findViewById(R.id.btn_close)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 24
+            y = 80
+        }
+
+        var initX = 0
+        var initY = 0
+        var initTouchX = 0f
+        var initTouchY = 0f
+        panelView.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initX = params.x
+                    initY = params.y
+                    initTouchX = event.rawX
+                    initTouchY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = initX - (event.rawX - initTouchX).toInt()
+                    params.y = initY + (event.rawY - initTouchY).toInt()
+                    windowManager.updateViewLayout(panelView, params)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        btnToggle.setOnClickListener {
+            injectionEnabled = !injectionEnabled
+            if (!injectionEnabled) {
+                stateMachine.reset()
+                touchInjector.releaseAll()
+            }
+            btnToggle.text = if (injectionEnabled) "暂停" else "恢复"
+        }
+
+        btnClose.setOnClickListener {
+            stopSelf()
+        }
+
+        windowManager.addView(panelView, params)
+    }
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val cameraProvider = future.get()
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+                .also {
+                    it.setAnalyzer(cameraExecutor) { imageProxy ->
+                        handTracker?.analyzeFrame(imageProxy)
+                    }
+                }
+
+            val selector = if (cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
+                CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
+            }
+
+            cameraProvider.unbindAll()
+            cameraProvider.bindToLifecycle(this, selector, preview, analysis)
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun createNotification(): Notification {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, "隔空手势悬浮服务", NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("隔空手势白板触控运行中")
+            .setContentText("正在将远距手势实时注入虚拟触控驱动")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .build()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handTracker?.close()
+        touchInjector.stop()
+        cameraExecutor.shutdown()
+        if (::panelView.isInitialized) windowManager.removeView(panelView)
+        if (::hudView.isInitialized) windowManager.removeView(hudView)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        return START_STICKY
+    }
+}
