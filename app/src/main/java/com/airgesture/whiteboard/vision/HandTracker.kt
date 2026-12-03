@@ -47,9 +47,9 @@ class HandTracker(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.45f)
-                .setMinHandPresenceConfidence(0.45f)
-                .setMinTrackingConfidence(0.45f)
+                .setMinHandDetectionConfidence(0.50f)
+                .setMinHandPresenceConfidence(0.50f)
+                .setMinTrackingConfidence(0.50f)
                 .setResultListener { result, _ -> handleResult(result) }
                 .setErrorListener { e ->
                     Log.e(TAG, "MediaPipe runtime error: ${e.message}", e)
@@ -58,7 +58,7 @@ class HandTracker(
                 .build()
 
             handLandmarker = HandLandmarker.createFromOptions(context, options)
-            Log.i(TAG, "[INIT] HandLandmarker initialized with GPU delegate")
+            Log.i(TAG, "[INIT] HandLandmarker initialized with GPU delegate (palm-centroid mode)")
         } catch (e: Exception) {
             Log.w(TAG, "[INIT] GPU delegate failed, falling back to CPU: ${e.message}")
             try {
@@ -71,6 +71,9 @@ class HandTracker(
                     )
                     .setRunningMode(RunningMode.LIVE_STREAM)
                     .setNumHands(2)
+                    .setMinHandDetectionConfidence(0.50f)
+                    .setMinHandPresenceConfidence(0.50f)
+                    .setMinTrackingConfidence(0.50f)
                     .setResultListener { result, _ -> handleResult(result) }
                     .setErrorListener { err ->
                         Log.e(TAG, "MediaPipe CPU error: ${err.message}", err)
@@ -78,7 +81,7 @@ class HandTracker(
                     }
                     .build()
                 handLandmarker = HandLandmarker.createFromOptions(context, cpuOptions)
-                Log.i(TAG, "[INIT] HandLandmarker initialized with CPU delegate")
+                Log.i(TAG, "[INIT] HandLandmarker initialized with CPU delegate (palm-centroid mode)")
             } catch (ex: Exception) {
                 Log.e(TAG, "[INIT] HandLandmarker failed: ${ex.message}", ex)
                 onError("Missing assets/$MODEL_ASSET: ${ex.message}")
@@ -114,27 +117,39 @@ class HandTracker(
     private fun handleResult(result: HandLandmarkerResult) {
         val now = SystemClock.uptimeMillis()
         frameCounter++
-        val observations = result.landmarks().mapNotNull { lm ->
-            if (lm.size < 10) return@mapNotNull null
+        val handednessList = result.handednesses()
+
+        val observations = result.landmarks().mapIndexedNotNull { idx, lm ->
+            if (lm.size < 18) return@mapIndexedNotNull null
             val wrist = lm[0]
             val thumbTip = lm[4]
+            val indexMcp = lm[5]
             val indexTip = lm[8]
             val middleMcp = lm[9]
+            val pinkyMcp = lm[17]
 
+            // Stable palm-triangle centroid (#0, #5, #17) instead of noisy fingertips
+            val palmX = (wrist.x() + indexMcp.x() + pinkyMcp.x()) / 3.0f
+            val palmY = (wrist.y() + indexMcp.y() + pinkyMcp.y()) / 3.0f
+
+            // Distance-invariant pinch ratio using #4-#8 normalized by #0-#9 palm length
             val palmSize = hypot(middleMcp.x() - wrist.x(), middleMcp.y() - wrist.y())
                 .coerceAtLeast(1e-3f)
             val pinchDist = hypot(thumbTip.x() - indexTip.x(), thumbTip.y() - indexTip.y())
 
+            val label = handednessList.getOrNull(idx)?.firstOrNull()?.categoryName() ?: "Unknown"
+
             HandObservation(
-                cursorX = (thumbTip.x() + indexTip.x()) * 0.5f,
-                cursorY = (thumbTip.y() + indexTip.y()) * 0.5f,
-                pinchRatio = pinchDist / palmSize
+                cursorX = palmX,
+                cursorY = palmY,
+                pinchRatio = pinchDist / palmSize,
+                handedness = label
             )
         }
 
         if (now - lastLogMs >= 500L) {
             val summary = observations.mapIndexed { idx, h ->
-                "H$idx(x=${"%.2f".format(h.cursorX)},y=${"%.2f".format(h.cursorY)},pinch=${"%.2f".format(h.pinchRatio)})"
+                "H$idx[${h.handedness}](palm=${"%.2f".format(h.cursorX)},${"%.2f".format(h.cursorY)},pinch=${"%.2f".format(h.pinchRatio)})"
             }.joinToString(" ")
             Log.d(TAG, "[HANDS] count=${observations.size} frames=$frameCounter $summary")
             lastLogMs = now
