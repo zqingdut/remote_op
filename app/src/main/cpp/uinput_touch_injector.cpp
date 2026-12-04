@@ -311,8 +311,8 @@ void UinputTouchInjector::sendFingerDown(int slot, int32_t x, int32_t y) {
     if (nextTrackingId_ > 65000) nextTrackingId_ = 1;
     emit(EV_ABS, ABS_MT_POSITION_X, x);
     emit(EV_ABS, ABS_MT_POSITION_Y, y);
-    emit(EV_ABS, ABS_MT_TOUCH_MAJOR, 24);
-    emit(EV_ABS, ABS_MT_PRESSURE, 128);
+    emit(EV_ABS, ABS_MT_TOUCH_MAJOR, 3);
+    emit(EV_ABS, ABS_MT_PRESSURE, 40);
     if (activeCount_ == 0) {
         emit(EV_KEY, BTN_TOUCH, 1);
         emit(EV_KEY, BTN_TOOL_FINGER, 1);

@@ -43,7 +43,7 @@ class CursorHudView(context: Context) : View(context) {
                 canvas.drawCircle(cx, cy, 24f, fillPaint)
                 canvas.drawCircle(cx, cy, 24f, ringPaint)
             }
-            GestureMode.PAN_ARMING -> {
+            GestureMode.PAN_ARMING, GestureMode.ZOOM_ARMING -> {
                 ringPaint.color = Color.argb(230, 255, 193, 7)
                 val cx = command.x0 * width
                 val cy = command.y0 * height

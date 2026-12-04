@@ -5,14 +5,14 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 data class HandObservation(
-    val cursorX: Float,       // Palm centroid X (0..1)
-    val cursorY: Float,       // Palm centroid Y (0..1)
-    val pinchRatio: Float,    // Distance-invariant thumb-index ratio
+    val cursorX: Float,
+    val cursorY: Float,
+    val pinchRatio: Float,
     val handedness: String = "Unknown"
 )
 
 enum class GestureMode {
-    IDLE, HOVER, PAN_ARMING, PANNING, ZOOMING
+    IDLE, HOVER, PAN_ARMING, PANNING, ZOOM_ARMING, ZOOMING
 }
 
 data class TouchCommand(
@@ -24,17 +24,12 @@ data class TouchCommand(
     val y1: Float = 0.5f
 )
 
-/**
- * Far-field anti-drift gesture state machine:
- * 1. Palm-centroid coordinates + nearest-neighbor primary hand locking
- * 2. Outlier jump rejection (discards single-frame MediaPipe glitches > 15% width)
- * 3. Far-field tuned 1€ Filter (minCutoff=0.45, beta=0.025) + pinch EMA smoothing
- * 4. Spatial hysteresis deadzone to eliminate stationary hover/pan/zoom drift
- */
 class GestureStateMachine(
-    private val pinchEngageThreshold: Float = 0.42f,
-    private val pinchReleaseThreshold: Float = 0.56f,
+    private val pinchEngageThreshold: Float = 0.40f,
+    private val pinchReleaseThreshold: Float = 0.54f,
     private val clutchHoldMs: Long = 160L,
+    private val zoomHoldMs: Long = 140L,
+    private val minTwoHandSpan: Float = 0.12f,
     private val panGain: Float = 1.12f,
     private val zoomGain: Float = 1.20f,
     private val panDeadzone: Float = 0.006f,
@@ -52,15 +47,14 @@ class GestureStateMachine(
 
     private var mode: GestureMode = GestureMode.IDLE
     private var armStartMs: Long = 0L
+    private var zoomArmStartMs: Long = 0L
 
-    // Primary hand lock & outlier rejection state
     private var hasPrimaryLock = false
     private var lockedRawX = 0.5f
     private var lockedRawY = 0.5f
     private var consecutiveJumpCount = 0
     private var smoothPinch0: Float? = null
 
-    // Panning anchors & deadzone output lock
     private var panHandStartX = 0.5f
     private var panHandStartY = 0.5f
     private var panScreenStartX = 0.5f
@@ -68,7 +62,6 @@ class GestureStateMachine(
     private var lastPanOutX = 0.5f
     private var lastPanOutY = 0.5f
 
-    // Zooming anchors & deadzone output lock
     private var zoomStartSpan = 0.25f
     private var lastZoomHalfDist = 0.16f
     private var lastRawSpan: Float? = null
@@ -84,7 +77,6 @@ class GestureStateMachine(
         if (!hasPrimaryLock || hands.size == 1) {
             return hands[0]
         }
-        // Nearest-neighbor lock prevents hands[0]/hands[1] index swap jumps
         return hands.minByOrNull { hypot(it.cursorX - lockedRawX, it.cursorY - lockedRawY) } ?: hands[0]
     }
 
@@ -97,38 +89,38 @@ class GestureStateMachine(
             return TouchCommand(GestureMode.IDLE, 0)
         }
 
-        // 1. Two-hand pinch-to-zoom check
+        // 1. Two-hand pinch-to-zoom check (requires 2 distinct hands >= minTwoHandSpan apart + 140ms hold)
         if (hands.size >= 2) {
             val h0 = hands[0]
             val h1 = hands[1]
+            val rawSpan = hypot(h0.cursorX - h1.cursorX, h0.cursorY - h1.cursorY)
             val threshold = if (mode == GestureMode.ZOOMING) pinchReleaseThreshold else pinchEngageThreshold
-            if (h0.pinchRatio < threshold && h1.pinchRatio < threshold) {
-                val rawSpan = hypot(h0.cursorX - h1.cursorX, h0.cursorY - h1.cursorY)
-                    .coerceAtLeast(0.05f)
 
-                // Reject single-frame span glitch
+            if (rawSpan >= minTwoHandSpan && h0.pinchRatio < threshold && h1.pinchRatio < threshold) {
                 val prevSpan = lastRawSpan
                 if (prevSpan != null && abs(rawSpan - prevSpan) > maxJumpPerFrame) {
                     Log.w(TAG, "[OUTLIER] Ignored zoom span jump: ${"%.3f".format(prevSpan)} -> ${"%.3f".format(rawSpan)}")
-                    return TouchCommand(
-                        mode = GestureMode.ZOOMING,
-                        pointerCount = 2,
-                        x0 = 0.5f - lastZoomHalfDist,
-                        y0 = 0.5f,
-                        x1 = 0.5f + lastZoomHalfDist,
-                        y1 = 0.5f
-                    )
+                    return if (mode == GestureMode.ZOOMING) {
+                        TouchCommand(GestureMode.ZOOMING, 2, 0.5f - lastZoomHalfDist, 0.5f, 0.5f + lastZoomHalfDist, 0.5f)
+                    } else {
+                        TouchCommand(GestureMode.ZOOM_ARMING, 0)
+                    }
                 }
                 lastRawSpan = rawSpan
-
                 val smoothSpan = filterSpan.filter(rawSpan, timestampMs)
+
                 if (mode != GestureMode.ZOOMING) {
+                    if (mode != GestureMode.ZOOM_ARMING) {
+                        zoomArmStartMs = timestampMs
+                        setMode(GestureMode.ZOOM_ARMING, "span=${"%.3f".format(rawSpan)} p0=${"%.2f".format(h0.pinchRatio)} p1=${"%.2f".format(h1.pinchRatio)}")
+                        return TouchCommand(GestureMode.ZOOM_ARMING, 0)
+                    }
+                    if (timestampMs - zoomArmStartMs < zoomHoldMs) {
+                        return TouchCommand(GestureMode.ZOOM_ARMING, 0)
+                    }
                     zoomStartSpan = smoothSpan
                     lastZoomHalfDist = 0.16f
-                    setMode(
-                        GestureMode.ZOOMING,
-                        "startSpan=${"%.3f".format(zoomStartSpan)} p0=${"%.2f".format(h0.pinchRatio)} p1=${"%.2f".format(h1.pinchRatio)}"
-                    )
+                    setMode(GestureMode.ZOOMING, "confirmed ${timestampMs - zoomArmStartMs}ms startSpan=${"%.3f".format(zoomStartSpan)}")
                 }
 
                 val scale = (smoothSpan / zoomStartSpan).coerceIn(0.30f, 3.0f)

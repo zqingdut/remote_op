@@ -107,8 +107,9 @@ class FloatingGestureService : LifecycleService() {
                     tvStatus.text = when (cmd.mode) {
                         GestureMode.IDLE -> "等待手势..."
                         GestureMode.HOVER -> "悬停定位"
-                        GestureMode.PAN_ARMING -> "捏合蓄力..."
+                        GestureMode.PAN_ARMING -> "单指捏合蓄力..."
                         GestureMode.PANNING -> "单指拖动中 (DOWN/MOVE)"
+                        GestureMode.ZOOM_ARMING -> "双指缩放蓄力..."
                         GestureMode.ZOOMING -> "双指缩放中 (2P-MOVE)"
                     }
                     tvDebug.text = "手:${hands.size} 捏:$p0/$p1 | $drvText"

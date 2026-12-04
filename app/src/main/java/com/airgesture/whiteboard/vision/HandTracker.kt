@@ -23,6 +23,8 @@ class HandTracker(
     companion object {
         private const val TAG = "AirGesture_Vision"
         private const val MODEL_ASSET = "hand_landmarker.task"
+        private const val LOWERED_HAND_Y_CUTOFF = 0.86f
+        private const val DUPLICATE_HAND_MIN_DIST = 0.10f
     }
 
     @Volatile
@@ -47,9 +49,9 @@ class HandTracker(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.50f)
-                .setMinHandPresenceConfidence(0.50f)
-                .setMinTrackingConfidence(0.50f)
+                .setMinHandDetectionConfidence(0.55f)
+                .setMinHandPresenceConfidence(0.60f)
+                .setMinTrackingConfidence(0.55f)
                 .setResultListener { result, _ -> handleResult(result) }
                 .setErrorListener { e ->
                     Log.e(TAG, "MediaPipe runtime error: ${e.message}", e)
@@ -58,7 +60,7 @@ class HandTracker(
                 .build()
 
             handLandmarker = HandLandmarker.createFromOptions(context, options)
-            Log.i(TAG, "[INIT] HandLandmarker initialized with GPU delegate (palm-centroid mode)")
+            Log.i(TAG, "[INIT] HandLandmarker initialized with GPU delegate")
         } catch (e: Exception) {
             Log.w(TAG, "[INIT] GPU delegate failed, falling back to CPU: ${e.message}")
             try {
@@ -71,9 +73,9 @@ class HandTracker(
                     )
                     .setRunningMode(RunningMode.LIVE_STREAM)
                     .setNumHands(2)
-                    .setMinHandDetectionConfidence(0.50f)
-                    .setMinHandPresenceConfidence(0.50f)
-                    .setMinTrackingConfidence(0.50f)
+                    .setMinHandDetectionConfidence(0.55f)
+                    .setMinHandPresenceConfidence(0.60f)
+                    .setMinTrackingConfidence(0.55f)
                     .setResultListener { result, _ -> handleResult(result) }
                     .setErrorListener { err ->
                         Log.e(TAG, "MediaPipe CPU error: ${err.message}", err)
@@ -81,7 +83,7 @@ class HandTracker(
                     }
                     .build()
                 handLandmarker = HandLandmarker.createFromOptions(context, cpuOptions)
-                Log.i(TAG, "[INIT] HandLandmarker initialized with CPU delegate (palm-centroid mode)")
+                Log.i(TAG, "[INIT] HandLandmarker initialized with CPU delegate")
             } catch (ex: Exception) {
                 Log.e(TAG, "[INIT] HandLandmarker failed: ${ex.message}", ex)
                 onError("Missing assets/$MODEL_ASSET: ${ex.message}")
@@ -119,7 +121,7 @@ class HandTracker(
         frameCounter++
         val handednessList = result.handednesses()
 
-        val observations = result.landmarks().mapIndexedNotNull { idx, lm ->
+        val rawObs = result.landmarks().mapIndexedNotNull { idx, lm ->
             if (lm.size < 18) return@mapIndexedNotNull null
             val wrist = lm[0]
             val thumbTip = lm[4]
@@ -128,15 +130,15 @@ class HandTracker(
             val middleMcp = lm[9]
             val pinkyMcp = lm[17]
 
-            // Stable palm-triangle centroid (#0, #5, #17) instead of noisy fingertips
             val palmX = (wrist.x() + indexMcp.x() + pinkyMcp.x()) / 3.0f
             val palmY = (wrist.y() + indexMcp.y() + pinkyMcp.y()) / 3.0f
 
-            // Distance-invariant pinch ratio using #4-#8 normalized by #0-#9 palm length
+            // Ignore hands lowered near the bottom edge of the camera frame
+            if (palmY > LOWERED_HAND_Y_CUTOFF) return@mapIndexedNotNull null
+
             val palmSize = hypot(middleMcp.x() - wrist.x(), middleMcp.y() - wrist.y())
                 .coerceAtLeast(1e-3f)
             val pinchDist = hypot(thumbTip.x() - indexTip.x(), thumbTip.y() - indexTip.y())
-
             val label = handednessList.getOrNull(idx)?.firstOrNull()?.categoryName() ?: "Unknown"
 
             HandObservation(
@@ -145,6 +147,17 @@ class HandTracker(
                 pinchRatio = pinchDist / palmSize,
                 handedness = label
             )
+        }
+
+        // Deduplicate phantom overlapping hands detected on the same physical hand
+        val observations = mutableListOf<HandObservation>()
+        for (cand in rawObs) {
+            val isDuplicate = observations.any { existing ->
+                hypot(cand.cursorX - existing.cursorX, cand.cursorY - existing.cursorY) < DUPLICATE_HAND_MIN_DIST
+            }
+            if (!isDuplicate) {
+                observations.add(cand)
+            }
         }
 
         if (now - lastLogMs >= 500L) {
