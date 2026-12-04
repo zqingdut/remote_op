@@ -34,8 +34,7 @@ bool UinputTouchInjector::init() {
     fd_ = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (fd_ < 0) {
         lastErrno_.store(errno);
-        LOGE("[INIT] open(/dev/uinput) FAILED: errno=%d (%s). Check root/chmod and SELinux (avc denied).",
-             errno, strerror(errno));
+        LOGE("[INIT] open(/dev/uinput) FAILED: errno=%d (%s)", errno, strerror(errno));
         return false;
     }
 
@@ -78,8 +77,7 @@ bool UinputTouchInjector::init() {
     usleep(180 * 1000);
     running_.store(true);
     workerThread_ = std::thread(&UinputTouchInjector::workerLoop, this);
-    LOGI("[INIT] Virtual_AirGesture_Touch created successfully (fd=%d, MT Protocol B, axis=0..%d)",
-         fd_, kAxisMax);
+    LOGI("[INIT] Virtual_AirGesture_Touch created successfully (fd=%d)", fd_);
     return true;
 }
 
@@ -93,18 +91,31 @@ void UinputTouchInjector::destroy() {
         ioctl(fd_, UI_DEV_DESTROY);
         close(fd_);
         fd_ = -1;
-        LOGI("[DESTROY] Virtual_AirGesture_Touch destroyed (total txFrames=%lld)",
+        LOGI("[DESTROY] Virtual_AirGesture_Touch destroyed (txFrames=%lld)",
              static_cast<long long>(txFrameCount_.load()));
     }
 }
 
+void UinputTouchInjector::triggerSwipe(float startX, float startY, float endX, float endY, int durationMs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    swipe_.active = true;
+    swipe_.startedDown = false;
+    swipe_.startX = std::clamp(startX, 0.02f, 0.98f);
+    swipe_.startY = std::clamp(startY, 0.02f, 0.98f);
+    swipe_.endX = std::clamp(endX, 0.02f, 0.98f);
+    swipe_.endY = std::clamp(endY, 0.02f, 0.98f);
+    swipe_.durationMs = std::clamp(durationMs, 60, 500);
+    swipe_.startTime = std::chrono::steady_clock::now();
+    LOGI("[TOUCH_SEQ] SWIPE_QUEUED (%.2f,%.2f) -> (%.2f,%.2f) in %dms",
+         swipe_.startX, swipe_.startY, swipe_.endX, swipe_.endY, swipe_.durationMs);
+}
+
 void UinputTouchInjector::updateSingleTouch(bool down, float normX, float normY) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (swipe_.active) return;
     lastUpdateTime_ = std::chrono::steady_clock::now();
 
-    // If previously in 2-finger mode, cleanly release both before starting single-finger sequence
     if (slots_[1].active && down) {
-        LOGI("[TOUCH_SEQ] Switching 2-finger -> 1-finger: releasing active zoom sequence first");
         for (int i = kMaxSlots - 1; i >= 0; --i) {
             if (slots_[i].active) {
                 sendFingerUp(i);
@@ -128,11 +139,10 @@ void UinputTouchInjector::updateSingleTouch(bool down, float normX, float normY)
 
 void UinputTouchInjector::updateTwoFingerTouch(bool down, float x0, float y0, float x1, float y1) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (swipe_.active) return;
     lastUpdateTime_ = std::chrono::steady_clock::now();
 
-    // If previously in 1-finger mode, cleanly release slot 0 before starting 2-finger zoom sequence
     if (slots_[0].active && !slots_[1].active && down) {
-        LOGI("[TOUCH_SEQ] Switching 1-finger -> 2-finger: releasing active pan sequence first");
         sendFingerUp(0);
         slots_[0].active = false;
         slots_[0].targetActive = false;
@@ -158,6 +168,7 @@ void UinputTouchInjector::updateTwoFingerTouch(bool down, float x0, float y0, fl
 
 void UinputTouchInjector::releaseAll() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (swipe_.active) return;
     for (int i = kMaxSlots - 1; i >= 0; --i) {
         slots_[i].targetActive = false;
         if (slots_[i].active) {
@@ -177,95 +188,125 @@ void UinputTouchInjector::workerLoop() {
         auto frameStart = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                frameStart - lastUpdateTime_).count();
 
-            // Watchdog: auto-release stuck touches if camera pipeline stalls > 180ms
-            if (elapsedMs > kWatchdogMs) {
-                bool hadActive = false;
+            // Priority 1: execute smooth 120Hz fling swipe animation if queued
+            if (swipe_.active) {
+                if (!swipe_.startedDown) {
+                    // Clean up any active slots first
+                    for (int i = kMaxSlots - 1; i >= 0; --i) {
+                        if (slots_[i].active) {
+                            sendFingerUp(i);
+                            slots_[i].active = false;
+                            slots_[i].targetActive = false;
+                            sync();
+                        }
+                    }
+                    sendFingerDown(0, toAxis(swipe_.startX), toAxis(swipe_.startY));
+                    sync();
+                    swipe_.startedDown = true;
+                    swipe_.startTime = frameStart;
+                    LOGI("[TOUCH_SEQ] SWIPE_DOWN (%.2f,%.2f)", swipe_.startX, swipe_.startY);
+                } else {
+                    float elapsed = std::chrono::duration<float, std::milli>(
+                        frameStart - swipe_.startTime).count();
+                    float t = std::clamp(elapsed / static_cast<float>(swipe_.durationMs), 0.0f, 1.0f);
+                    float cx = swipe_.startX + (swipe_.endX - swipe_.startX) * t;
+                    float cy = swipe_.startY + (swipe_.endY - swipe_.startY) * t;
+                    sendFingerMove(0, toAxis(cx), toAxis(cy));
+                    sync();
+
+                    if (t >= 1.0f) {
+                        sendFingerUp(0);
+                        sync();
+                        swipe_.active = false;
+                        swipe_.startedDown = false;
+                        LOGI("[TOUCH_SEQ] SWIPE_UP (%.2f,%.2f) tx=%lld",
+                             swipe_.endX, swipe_.endY, static_cast<long long>(txFrameCount_.load()));
+                    }
+                }
+            } else {
+                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    frameStart - lastUpdateTime_).count();
+
+                if (elapsedMs > kWatchdogMs) {
+                    bool hadActive = false;
+                    for (int i = 0; i < kMaxSlots; ++i) {
+                        if (slots_[i].active || slots_[i].targetActive) {
+                            hadActive = true;
+                            slots_[i].targetActive = false;
+                        }
+                    }
+                    if (hadActive) {
+                        LOGW("[WATCHDOG] No hand update for %lldms -> forcing UP",
+                             static_cast<long long>(elapsedMs));
+                    }
+                }
+
+                bool didDown = false;
                 for (int i = 0; i < kMaxSlots; ++i) {
-                    if (slots_[i].active || slots_[i].targetActive) {
-                        hadActive = true;
-                        slots_[i].targetActive = false;
+                    auto& s = slots_[i];
+                    if (s.targetActive && !s.active) {
+                        if (didDown) usleep(16 * 1000);
+                        s.currentX = s.targetX;
+                        s.currentY = s.targetY;
+                        int32_t ax = toAxis(s.currentX);
+                        int32_t ay = toAxis(s.currentY);
+                        sendFingerDown(i, ax, ay);
+                        s.active = true;
+                        sync();
+                        didDown = true;
+                        LOGI("[TOUCH_SEQ] %s (slot=%d, norm=(%.3f,%.3f))",
+                             (i == 0 ? "ACTION_DOWN" : "ACTION_POINTER_DOWN"),
+                             i, s.currentX, s.currentY);
                     }
                 }
-                if (hadActive) {
-                    LOGW("[WATCHDOG] No hand update for %lldms -> forcing UP on all slots",
-                         static_cast<long long>(elapsedMs));
-                }
-            }
 
-            // 1. Handle DOWN sequence (Slot 0 -> 16ms gap -> Slot 1 for Android ScaleGestureDetector)
-            bool didDown = false;
-            for (int i = 0; i < kMaxSlots; ++i) {
-                auto& s = slots_[i];
-                if (s.targetActive && !s.active) {
-                    if (didDown) {
-                        usleep(16 * 1000); // Ensure distinct event timestamp for ACTION_POINTER_DOWN
+                bool dirtyMove = false;
+                for (int i = 0; i < kMaxSlots; ++i) {
+                    auto& s = slots_[i];
+                    if (s.targetActive && s.active) {
+                        float nx = s.currentX + (s.targetX - s.currentX) * kLerpAlpha;
+                        float ny = s.currentY + (s.targetY - s.currentY) * kLerpAlpha;
+                        if (std::fabs(nx - s.currentX) > 1e-5f || std::fabs(ny - s.currentY) > 1e-5f) {
+                            s.currentX = nx;
+                            s.currentY = ny;
+                            sendFingerMove(i, toAxis(s.currentX), toAxis(s.currentY));
+                            dirtyMove = true;
+                        }
                     }
-                    s.currentX = s.targetX;
-                    s.currentY = s.targetY;
-                    int32_t ax = toAxis(s.currentX);
-                    int32_t ay = toAxis(s.currentY);
-                    sendFingerDown(i, ax, ay);
-                    s.active = true;
+                }
+                if (dirtyMove) {
                     sync();
-                    didDown = true;
-                    LOGI("[TOUCH_SEQ] %s (slot=%d, norm=(%.3f,%.3f), axis=(%d,%d))",
-                         (i == 0 ? "ACTION_DOWN" : "ACTION_POINTER_DOWN"),
-                         i, s.currentX, s.currentY, ax, ay);
+                    auto moveLogElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        frameStart - lastMoveLogTime_).count();
+                    if (moveLogElapsed >= 120) {
+                        lastMoveLogTime_ = frameStart;
+                        if (activeCount_ >= 2) {
+                            LOGI("[TOUCH_SEQ] ACTION_MOVE (2-finger) s0=(%.3f,%.3f) s1=(%.3f,%.3f) tx=%lld",
+                                 slots_[0].currentX, slots_[0].currentY,
+                                 slots_[1].currentX, slots_[1].currentY,
+                                 static_cast<long long>(txFrameCount_.load()));
+                        } else {
+                            LOGI("[TOUCH_SEQ] ACTION_MOVE (1-finger) s0=(%.3f,%.3f) tx=%lld",
+                                 slots_[0].currentX, slots_[0].currentY,
+                                 static_cast<long long>(txFrameCount_.load()));
+                        }
+                    }
                 }
-            }
 
-            // 2. Handle smooth MOVE sequence (both slots merged into one SYN_REPORT)
-            bool dirtyMove = false;
-            for (int i = 0; i < kMaxSlots; ++i) {
-                auto& s = slots_[i];
-                if (s.targetActive && s.active) {
-                    float nx = s.currentX + (s.targetX - s.currentX) * kLerpAlpha;
-                    float ny = s.currentY + (s.targetY - s.currentY) * kLerpAlpha;
-                    if (std::fabs(nx - s.currentX) > 1e-5f || std::fabs(ny - s.currentY) > 1e-5f) {
-                        s.currentX = nx;
-                        s.currentY = ny;
-                        sendFingerMove(i, toAxis(s.currentX), toAxis(s.currentY));
-                        dirtyMove = true;
+                bool didUp = false;
+                for (int i = kMaxSlots - 1; i >= 0; --i) {
+                    auto& s = slots_[i];
+                    if (!s.targetActive && s.active) {
+                        if (didUp) usleep(16 * 1000);
+                        sendFingerUp(i);
+                        s.active = false;
+                        sync();
+                        didUp = true;
+                        LOGI("[TOUCH_SEQ] %s (slot=%d, remaining=%d)",
+                             (activeCount_ == 0 ? "ACTION_UP" : "ACTION_POINTER_UP"),
+                             i, activeCount_);
                     }
-                }
-            }
-            if (dirtyMove) {
-                sync();
-                auto moveLogElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    frameStart - lastMoveLogTime_).count();
-                if (moveLogElapsed >= 120) {
-                    lastMoveLogTime_ = frameStart;
-                    if (activeCount_ >= 2) {
-                        LOGI("[TOUCH_SEQ] ACTION_MOVE (2-finger) s0=(%.3f,%.3f) s1=(%.3f,%.3f) tx=%lld",
-                             slots_[0].currentX, slots_[0].currentY,
-                             slots_[1].currentX, slots_[1].currentY,
-                             static_cast<long long>(txFrameCount_.load()));
-                    } else {
-                        LOGI("[TOUCH_SEQ] ACTION_MOVE (1-finger) s0=(%.3f,%.3f) tx=%lld",
-                             slots_[0].currentX, slots_[0].currentY,
-                             static_cast<long long>(txFrameCount_.load()));
-                    }
-                }
-            }
-
-            // 3. Handle UP sequence (Slot 1 -> 16ms gap -> Slot 0)
-            bool didUp = false;
-            for (int i = kMaxSlots - 1; i >= 0; --i) {
-                auto& s = slots_[i];
-                if (!s.targetActive && s.active) {
-                    if (didUp) {
-                        usleep(16 * 1000); // Ensure distinct event timestamp for ACTION_UP
-                    }
-                    sendFingerUp(i);
-                    s.active = false;
-                    sync();
-                    didUp = true;
-                    LOGI("[TOUCH_SEQ] %s (slot=%d, remainingActive=%d)",
-                         (activeCount_ == 0 ? "ACTION_UP" : "ACTION_POINTER_UP"),
-                         i, activeCount_);
                 }
             }
         }
@@ -292,8 +333,8 @@ bool UinputTouchInjector::emit(uint16_t type, uint16_t code, int32_t value) {
     ssize_t written = write(fd_, &ie, sizeof(ie));
     if (written != sizeof(ie)) {
         lastErrno_.store(errno);
-        LOGE("[EMIT] write(/dev/uinput) failed: type=%u code=%u val=%d errno=%d (%s)",
-             type, code, value, errno, strerror(errno));
+        LOGE("[EMIT] write(/dev/uinput) failed: type=%u code=%u errno=%d (%s)",
+             type, code, errno, strerror(errno));
         return false;
     }
     return true;

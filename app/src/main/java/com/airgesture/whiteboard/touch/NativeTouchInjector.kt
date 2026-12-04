@@ -17,7 +17,6 @@ class NativeTouchInjector {
             Log.i(TAG, "[PERM] /dev/uinput exists=${uinput.exists()} canWrite=${uinput.canWrite()}")
             if (uinput.canWrite()) return true
             return try {
-                // On rooted dev whiteboards, chmod + permissive SELinux allows untrusted_app to open /dev/uinput
                 val proc = Runtime.getRuntime().exec(
                     arrayOf("su", "-c", "chmod 666 /dev/uinput && setenforce 0")
                 )
@@ -53,6 +52,11 @@ class NativeTouchInjector {
         nativeUpdateTwoFingerTouch(down, x0, y0, x1, y1)
     }
 
+    fun performSwipe(startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Int = 150) {
+        if (!isReady) return
+        nativeTriggerSwipe(startX, startY, endX, endY, durationMs)
+    }
+
     fun releaseAll() {
         if (isReady) nativeReleaseAll()
     }
@@ -72,6 +76,9 @@ class NativeTouchInjector {
     private external fun nativeUpdateSingleTouch(down: Boolean, normX: Float, normY: Float)
     private external fun nativeUpdateTwoFingerTouch(
         down: Boolean, x0: Float, y0: Float, x1: Float, y1: Float
+    )
+    private external fun nativeTriggerSwipe(
+        startX: Float, startY: Float, endX: Float, endY: Float, durationMs: Int
     )
     private external fun nativeReleaseAll()
     private external fun nativeGetTxFrameCount(): Long

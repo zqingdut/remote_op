@@ -30,6 +30,14 @@ Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeUpdateTwoFingerTo
 }
 
 JNIEXPORT void JNICALL
+Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeTriggerSwipe(
+    JNIEnv*, jobject, jfloat startX, jfloat startY, jfloat endX, jfloat endY, jint durationMs) {
+    if (gInjector) {
+        gInjector->triggerSwipe(startX, startY, endX, endY, durationMs);
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_airgesture_whiteboard_touch_NativeTouchInjector_nativeReleaseAll(JNIEnv*, jobject) {
     if (gInjector) {
         gInjector->releaseAll();

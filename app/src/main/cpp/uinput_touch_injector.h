@@ -17,6 +17,17 @@ struct SlotState {
     float targetY = 0.5f;
 };
 
+struct SwipeAnim {
+    bool active = false;
+    bool startedDown = false;
+    float startX = 0.5f;
+    float startY = 0.5f;
+    float endX = 0.5f;
+    float endY = 0.5f;
+    int durationMs = 150;
+    std::chrono::steady_clock::time_point startTime;
+};
+
 class UinputTouchInjector {
 public:
     UinputTouchInjector();
@@ -27,6 +38,7 @@ public:
 
     void updateSingleTouch(bool down, float normX, float normY);
     void updateTwoFingerTouch(bool down, float x0, float y0, float x1, float y1);
+    void triggerSwipe(float startX, float startY, float endX, float endY, int durationMs);
     void releaseAll();
 
     int64_t getTxFrameCount() const { return txFrameCount_.load(); }
@@ -45,6 +57,7 @@ private:
     std::mutex mutex_;
 
     SlotState slots_[kMaxSlots];
+    SwipeAnim swipe_;
     int activeCount_ = 0;
     int32_t nextTrackingId_ = 1;
     std::chrono::steady_clock::time_point lastUpdateTime_;

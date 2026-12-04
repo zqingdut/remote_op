@@ -22,6 +22,8 @@ enum class GestureEvent {
     NONE,
     SWIPE_LEFT_PREV_PAGE,
     SWIPE_RIGHT_NEXT_PAGE,
+    SWIPE_UP,
+    SWIPE_DOWN,
     FIST_ZOOM_MIN
 }
 
@@ -124,14 +126,21 @@ class GestureStateMachine(
         val oldest = swipeHistory.first
         val dx = x - oldest.x
         val dy = y - oldest.y
-        if (abs(dx) >= swipeMinDx && abs(dx) > abs(dy) * 1.8f) {
+        val ev = when {
+            abs(dx) >= swipeMinDx && abs(dx) > abs(dy) * 1.6f -> {
+                if (dx < 0f) GestureEvent.SWIPE_LEFT_PREV_PAGE else GestureEvent.SWIPE_RIGHT_NEXT_PAGE
+            }
+            abs(dy) >= (swipeMinDx * 0.90f) && abs(dy) > abs(dx) * 1.6f -> {
+                if (dy < 0f) GestureEvent.SWIPE_UP else GestureEvent.SWIPE_DOWN
+            }
+            else -> GestureEvent.NONE
+        }
+        if (ev != GestureEvent.NONE) {
             swipeHistory.clear()
             lastSwipeTriggerMs = tsMs
-            val ev = if (dx < 0f) GestureEvent.SWIPE_LEFT_PREV_PAGE else GestureEvent.SWIPE_RIGHT_NEXT_PAGE
             Log.i(TAG, "[EVENT] $ev (dx=${"%.3f".format(dx)}, dy=${"%.3f".format(dy)}, dt=${tsMs - oldest.tsMs}ms)")
-            return ev
         }
-        return GestureEvent.NONE
+        return ev
     }
 
     fun process(hands: List<HandObservation>, timestampMs: Long): TouchCommand {
