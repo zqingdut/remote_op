@@ -46,9 +46,9 @@ class GestureStateMachine(
     private val zoomHoldMs: Long = 140L,
     private val fistHoldMs: Long = 280L,
     private val fistCooldownMs: Long = 1500L,
-    private val swipeWindowMs: Long = 380L,
-    private val swipeMinDx: Float = 0.22f,
-    private val swipeCooldownMs: Long = 900L,
+    private val swipeWindowMs: Long = 450L,
+    private val swipeMinDx: Float = 0.15f,
+    private val swipeCooldownMs: Long = 850L,
     private val minTwoHandSpan: Float = 0.12f,
     private val panGain: Float = 1.12f,
     private val zoomGain: Float = 1.20f,
@@ -127,10 +127,10 @@ class GestureStateMachine(
         val dx = x - oldest.x
         val dy = y - oldest.y
         val ev = when {
-            abs(dx) >= swipeMinDx && abs(dx) > abs(dy) * 1.6f -> {
+            abs(dx) >= swipeMinDx && abs(dx) > abs(dy) * 1.4f -> {
                 if (dx < 0f) GestureEvent.SWIPE_LEFT_PREV_PAGE else GestureEvent.SWIPE_RIGHT_NEXT_PAGE
             }
-            abs(dy) >= (swipeMinDx * 0.90f) && abs(dy) > abs(dx) * 1.6f -> {
+            abs(dy) >= swipeMinDx && abs(dy) > abs(dx) * 1.4f -> {
                 if (dy < 0f) GestureEvent.SWIPE_UP else GestureEvent.SWIPE_DOWN
             }
             else -> GestureEvent.NONE
@@ -215,11 +215,12 @@ class GestureStateMachine(
         }
         lastRawSpan = null
 
-        // 2. Single-hand tracking with primary hand lock & outlier rejection
+        // 2. Single-hand tracking with primary hand lock & mode-aware outlier rejection
         val primary = selectPrimaryHand(hands)
+        val jumpLimit = if (mode == GestureMode.PANNING) maxJumpPerFrame else 0.38f
         if (hasPrimaryLock) {
             val jump = hypot(primary.cursorX - lockedRawX, primary.cursorY - lockedRawY)
-            if (jump > maxJumpPerFrame) {
+            if (jump > jumpLimit) {
                 consecutiveJumpCount++
                 if (consecutiveJumpCount < 2) {
                     Log.w(TAG, "[OUTLIER] Rejected 1-frame jump=${"%.3f".format(jump)} at mode=$mode")
@@ -261,15 +262,18 @@ class GestureStateMachine(
             return TouchCommand(GestureMode.FIST_ARMING, 0, x0 = sx, y0 = sy)
         }
 
-        // 4. Open-palm horizontal swipe -> broadcast PREV_PAGE / NEXT_PAGE
-        if (primary.isOpenPalm && mode != GestureMode.PANNING) {
-            setMode(GestureMode.HOVER, "open palm")
+        // 4. Open/unpinched palm 4-way fast swipe (uses raw palm coords so 1-euro lag never dampens fast swipes)
+        val unpinched = primary.isOpenPalm || primary.pinchRatio >= pinchReleaseThreshold
+        if (unpinched && mode != GestureMode.PANNING && mode != GestureMode.PAN_ARMING) {
+            setMode(GestureMode.HOVER, "open/unpinched palm")
             lastPanOutX = sx
             lastPanOutY = sy
-            val swipeEvent = detectPalmSwipe(sx, sy, timestampMs)
+            val swipeEvent = detectPalmSwipe(primary.cursorX, primary.cursorY, timestampMs)
             return TouchCommand(GestureMode.HOVER, 0, x0 = sx, y0 = sy, event = swipeEvent)
         }
-        swipeHistory.clear()
+        if (mode == GestureMode.PANNING || mode == GestureMode.PAN_ARMING) {
+            swipeHistory.clear()
+        }
 
         // 5. Single-hand thumb+index pinch pan (only when NOT a 5-finger fist)
         val prevPinch = smoothPinch0

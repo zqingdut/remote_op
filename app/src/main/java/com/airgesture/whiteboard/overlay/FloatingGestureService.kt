@@ -75,7 +75,7 @@ class FloatingGestureService : LifecycleService() {
     private var hudAttached = false
     private var bannerText: String? = null
     private var bannerUntilMs: Long = 0L
-    private var cachedIsWhiteboard = false
+    private var cachedIsWhiteboard: Boolean? = null
     private var lastFocusCheckMs: Long = 0L
     private var swipeHudSuppressUntilMs: Long = 0L
 
@@ -153,20 +153,20 @@ class FloatingGestureService : LifecycleService() {
         startCamera()
     }
 
-    private fun isWhiteboardInForeground(): Boolean {
+    private fun isWhiteboardInForeground(): Boolean? {
         val now = SystemClock.uptimeMillis()
-        if (now - lastFocusCheckMs < 700L) return cachedIsWhiteboard
+        if (now - lastFocusCheckMs < 700L && cachedIsWhiteboard != null) return cachedIsWhiteboard
         lastFocusCheckMs = now
-        val detected = try {
+        val detected: Boolean? = try {
             val proc = Runtime.getRuntime().exec(
                 arrayOf("su", "-c", "dumpsys window displays | grep -E 'mCurrentFocus|mFocusedApp'")
             )
             val output = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
-            output.contains(TARGET_WHITEBOARD_PACKAGE)
+            val code = proc.waitFor()
+            if (code == 0 && output.isNotBlank()) output.contains(TARGET_WHITEBOARD_PACKAGE) else null
         } catch (e: Exception) {
-            Log.w(TAG, "[FOCUS] dumpsys check failed: ${e.message}")
-            false
+            Log.w(TAG, "[FOCUS] dumpsys via su unavailable: ${e.message}")
+            null
         }
         if (detected != cachedIsWhiteboard) {
             Log.i(TAG, "[FOCUS] foreground isWhiteboard=$detected")
@@ -186,37 +186,7 @@ class FloatingGestureService : LifecycleService() {
         Log.i(TAG, "[LAUNCHER_SWIPE] $label ($startX,$startY)->($endX,$endY)")
     }
 
-    private fun handleGestureEvent(event: GestureEvent) {
-        if (event == GestureEvent.NONE) return
-        val onWhiteboard = isWhiteboardInForeground()
-
-        // Non-whiteboard (e.g. Launcher / browser / docs): 4-way fast uinput fling swipe
-        if (!onWhiteboard) {
-            when (event) {
-                GestureEvent.SWIPE_LEFT_PREV_PAGE ->
-                    triggerNonWhiteboardSwipe(0.78f, 0.50f, 0.22f, 0.50f, "桌面快滑: 向左翻页")
-                GestureEvent.SWIPE_RIGHT_NEXT_PAGE ->
-                    triggerNonWhiteboardSwipe(0.22f, 0.50f, 0.78f, 0.50f, "桌面快滑: 向右翻页")
-                GestureEvent.SWIPE_UP ->
-                    triggerNonWhiteboardSwipe(0.50f, 0.76f, 0.50f, 0.24f, "桌面快滑: 向上翻页")
-                GestureEvent.SWIPE_DOWN ->
-                    triggerNonWhiteboardSwipe(0.50f, 0.24f, 0.50f, 0.76f, "桌面快滑: 向下翻页")
-                GestureEvent.FIST_ZOOM_MIN -> {
-                    // Ignore whiteboard-only zoom-min fist on Launcher
-                }
-                GestureEvent.NONE -> {}
-            }
-            return
-        }
-
-        // Whiteboard (com.device.cp): send targeted broadcast for page-turn & zoom-min
-        val (commandValue, uiLabel) = when (event) {
-            GestureEvent.SWIPE_LEFT_PREV_PAGE -> CMD_PAGE_PREV to "广播: 上一页 (PAGE_PREV)"
-            GestureEvent.SWIPE_RIGHT_NEXT_PAGE -> CMD_PAGE_NEXT to "广播: 下一页 (PAGE_NEXT)"
-            GestureEvent.FIST_ZOOM_MIN -> CMD_ZOOM_MIN to "广播: 缩放到最小 (ZOOM_MIN)"
-            GestureEvent.SWIPE_UP, GestureEvent.SWIPE_DOWN, GestureEvent.NONE -> return
-        }
-
+    private fun sendWhiteboardBroadcast(commandValue: String, uiLabel: String) {
         val intent = Intent(ACTION_GESTURE_COMMAND).apply {
             setPackage(TARGET_WHITEBOARD_PACKAGE)
             addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
@@ -231,6 +201,42 @@ class FloatingGestureService : LifecycleService() {
             TAG,
             "[BROADCAST] action=$ACTION_GESTURE_COMMAND target=$TARGET_WHITEBOARD_PACKAGE command=$commandValue"
         )
+    }
+
+    private fun handleGestureEvent(event: GestureEvent) {
+        if (event == GestureEvent.NONE) return
+        val onWhiteboard = isWhiteboardInForeground()
+        Log.i(TAG, "[EVENT_ROUTE] event=$event onWhiteboard=$onWhiteboard")
+
+        // If foreground is confirmed non-whiteboard (e.g. Launcher), inject 4-way fast uinput fling swipe
+        if (onWhiteboard == false) {
+            when (event) {
+                GestureEvent.SWIPE_LEFT_PREV_PAGE ->
+                    triggerNonWhiteboardSwipe(0.78f, 0.50f, 0.22f, 0.50f, "桌面快滑: 向左翻页")
+                GestureEvent.SWIPE_RIGHT_NEXT_PAGE ->
+                    triggerNonWhiteboardSwipe(0.22f, 0.50f, 0.78f, 0.50f, "桌面快滑: 向右翻页")
+                GestureEvent.SWIPE_UP ->
+                    triggerNonWhiteboardSwipe(0.50f, 0.76f, 0.50f, 0.24f, "桌面快滑: 向上翻页")
+                GestureEvent.SWIPE_DOWN ->
+                    triggerNonWhiteboardSwipe(0.50f, 0.24f, 0.50f, 0.76f, "桌面快滑: 向下翻页")
+                GestureEvent.FIST_ZOOM_MIN -> {}
+                GestureEvent.NONE -> {}
+            }
+            return
+        }
+
+        // Foreground is whiteboard (true) OR unknown (null when `su` unavailable):
+        // Always deliver targeted broadcast to com.device.cp for page-turn & zoom-min
+        when (event) {
+            GestureEvent.SWIPE_LEFT_PREV_PAGE -> sendWhiteboardBroadcast(CMD_PAGE_PREV, "广播: 上一页 (PAGE_PREV)")
+            GestureEvent.SWIPE_RIGHT_NEXT_PAGE -> sendWhiteboardBroadcast(CMD_PAGE_NEXT, "广播: 下一页 (PAGE_NEXT)")
+            GestureEvent.FIST_ZOOM_MIN -> sendWhiteboardBroadcast(CMD_ZOOM_MIN, "广播: 缩放到最小 (ZOOM_MIN)")
+            GestureEvent.SWIPE_UP ->
+                if (onWhiteboard == null) triggerNonWhiteboardSwipe(0.50f, 0.76f, 0.50f, 0.24f, "快滑: 向上")
+            GestureEvent.SWIPE_DOWN ->
+                if (onWhiteboard == null) triggerNonWhiteboardSwipe(0.50f, 0.24f, 0.50f, 0.76f, "快滑: 向下")
+            GestureEvent.NONE -> {}
+        }
     }
 
     private fun setHudVisibleOnMain(visible: Boolean) {
