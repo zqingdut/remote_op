@@ -129,6 +129,13 @@ class FloatingGestureService : LifecycleService() {
 
     private fun setupHudOverlay() {
         hudView = CursorHudView(this)
+        val maxAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val im = getSystemService(android.hardware.input.InputManager::class.java)
+            (im?.maximumObscuringOpacityForTouch ?: 0.8f) - 0.05f
+        } else {
+            0.75f
+        }.coerceIn(0.1f, 0.75f)
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -137,7 +144,12 @@ class FloatingGestureService : LifecycleService() {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        )
+        ).apply {
+            // Required on Android 12+: overlay alpha must stay <= maximumObscuringOpacityForTouch (0.80)
+            // or InputDispatcher drops all pass-through touch events as untrusted touches.
+            alpha = maxAlpha
+        }
+        Log.i(TAG, "[HUD] Added pass-through HUD overlay with alpha=$maxAlpha")
         windowManager.addView(hudView, params)
     }
 
