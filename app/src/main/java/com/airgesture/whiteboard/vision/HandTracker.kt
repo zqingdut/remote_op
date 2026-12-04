@@ -122,13 +122,16 @@ class HandTracker(
         val handednessList = result.handednesses()
 
         val rawObs = result.landmarks().mapIndexedNotNull { idx, lm ->
-            if (lm.size < 18) return@mapIndexedNotNull null
+            if (lm.size < 21) return@mapIndexedNotNull null
             val wrist = lm[0]
             val thumbTip = lm[4]
             val indexMcp = lm[5]
             val indexTip = lm[8]
             val middleMcp = lm[9]
+            val middleTip = lm[12]
+            val ringTip = lm[16]
             val pinkyMcp = lm[17]
+            val pinkyTip = lm[20]
 
             val palmX = (wrist.x() + indexMcp.x() + pinkyMcp.x()) / 3.0f
             val palmY = (wrist.y() + indexMcp.y() + pinkyMcp.y()) / 3.0f
@@ -139,12 +142,28 @@ class HandTracker(
             val palmSize = hypot(middleMcp.x() - wrist.x(), middleMcp.y() - wrist.y())
                 .coerceAtLeast(1e-3f)
             val pinchDist = hypot(thumbTip.x() - indexTip.x(), thumbTip.y() - indexTip.y())
+
+            // Distance-invariant finger extension ratios (tip-to-wrist / palmSize)
+            val indexExt = hypot(indexTip.x() - wrist.x(), indexTip.y() - wrist.y()) / palmSize
+            val middleExt = hypot(middleTip.x() - wrist.x(), middleTip.y() - wrist.y()) / palmSize
+            val ringExt = hypot(ringTip.x() - wrist.x(), ringTip.y() - wrist.y()) / palmSize
+            val pinkyExt = hypot(pinkyTip.x() - wrist.x(), pinkyTip.y() - wrist.y()) / palmSize
+            val thumbToMid = hypot(thumbTip.x() - middleMcp.x(), thumbTip.y() - middleMcp.y()) / palmSize
+
+            val extendedCount = listOf(indexExt, middleExt, ringExt, pinkyExt).count { it >= 1.45f }
+            val curledCount = listOf(indexExt, middleExt, ringExt, pinkyExt).count { it <= 1.18f }
+
+            val isOpenPalm = extendedCount >= 3
+            val isFist = (curledCount == 4 && thumbToMid <= 0.95f)
+
             val label = handednessList.getOrNull(idx)?.firstOrNull()?.categoryName() ?: "Unknown"
 
             HandObservation(
                 cursorX = palmX,
                 cursorY = palmY,
                 pinchRatio = pinchDist / palmSize,
+                isOpenPalm = isOpenPalm,
+                isFist = isFist,
                 handedness = label
             )
         }
@@ -162,7 +181,12 @@ class HandTracker(
 
         if (now - lastLogMs >= 500L) {
             val summary = observations.mapIndexed { idx, h ->
-                "H$idx[${h.handedness}](palm=${"%.2f".format(h.cursorX)},${"%.2f".format(h.cursorY)},pinch=${"%.2f".format(h.pinchRatio)})"
+                val tag = when {
+                    h.isFist -> "FIST"
+                    h.isOpenPalm -> "PALM"
+                    else -> "OTHER"
+                }
+                "H$idx[${h.handedness}/$tag](palm=${"%.2f".format(h.cursorX)},${"%.2f".format(h.cursorY)},pinch=${"%.2f".format(h.pinchRatio)})"
             }.joinToString(" ")
             Log.d(TAG, "[HANDS] count=${observations.size} frames=$frameCounter $summary")
             lastLogMs = now

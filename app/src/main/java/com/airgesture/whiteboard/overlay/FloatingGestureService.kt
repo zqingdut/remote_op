@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Gravity
@@ -26,6 +27,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import com.airgesture.whiteboard.R
+import com.airgesture.whiteboard.gesture.GestureEvent
 import com.airgesture.whiteboard.gesture.GestureMode
 import com.airgesture.whiteboard.gesture.GestureStateMachine
 import com.airgesture.whiteboard.gesture.TouchCommand
@@ -40,6 +42,17 @@ class FloatingGestureService : LifecycleService() {
         private const val TAG = "AirGesture_Service"
         private const val CHANNEL_ID = "air_gesture_overlay_channel"
         private const val NOTIF_ID = 1001
+
+        // Targeted broadcast protocol for com.device.cp whiteboard app
+        const val ACTION_GESTURE_COMMAND = "com.airgesture.whiteboard.ACTION_GESTURE_COMMAND"
+        const val TARGET_WHITEBOARD_PACKAGE = "com.device.cp"
+        const val EXTRA_COMMAND = "command"
+        const val EXTRA_TIMESTAMP = "timestamp"
+        const val EXTRA_SOURCE = "source"
+
+        const val CMD_PAGE_PREV = "PAGE_PREV"
+        const val CMD_PAGE_NEXT = "PAGE_NEXT"
+        const val CMD_ZOOM_MIN = "ZOOM_MIN"
     }
 
     private lateinit var windowManager: WindowManager
@@ -60,6 +73,8 @@ class FloatingGestureService : LifecycleService() {
     private var injectionEnabled = true
     private var lastDispatchedPointerCount = 0
     private var hudAttached = false
+    private var bannerText: String? = null
+    private var bannerUntilMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -88,9 +103,12 @@ class FloatingGestureService : LifecycleService() {
 
                 val cmd = stateMachine.process(hands, ts)
 
-                // CRITICAL for Android 12+ Untrusted Touch Blocking:
-                // Detach full-screen HUD before/during active touch injection (PANNING/ZOOMING)
-                // so ZERO overlay window obscures the target whiteboard app (obscuring opacity = 0.00).
+                // Handle discrete gesture broadcast events
+                if (cmd.event != GestureEvent.NONE) {
+                    handleGestureEvent(cmd.event)
+                }
+
+                // Detach full-screen HUD during active uinput touch injection (Android 12+ untrusted touch protection)
                 val showHud = (cmd.pointerCount == 0 && cmd.mode != GestureMode.IDLE)
                 setHudVisibleOnMain(showHud)
                 if (showHud) {
@@ -102,15 +120,22 @@ class FloatingGestureService : LifecycleService() {
                 val p0 = hands.getOrNull(0)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
                 val p1 = hands.getOrNull(1)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
                 val drvText = if (touchInjector.isReady) "OK tx:${touchInjector.getTxFrameCount()}" else "ERR(${touchInjector.getLastErrno()})"
+                val nowMs = SystemClock.uptimeMillis()
 
                 panelView.post {
-                    tvStatus.text = when (cmd.mode) {
-                        GestureMode.IDLE -> "等待手势..."
-                        GestureMode.HOVER -> "悬停定位"
-                        GestureMode.PAN_ARMING -> "单指捏合蓄力..."
-                        GestureMode.PANNING -> "单指拖动中 (DOWN/MOVE)"
-                        GestureMode.ZOOM_ARMING -> "双指缩放蓄力..."
-                        GestureMode.ZOOMING -> "双指缩放中 (2P-MOVE)"
+                    val activeBanner = bannerText
+                    tvStatus.text = if (activeBanner != null && nowMs < bannerUntilMs) {
+                        activeBanner
+                    } else {
+                        when (cmd.mode) {
+                            GestureMode.IDLE -> "等待手势..."
+                            GestureMode.HOVER -> "悬停 / 挥掌翻页就绪"
+                            GestureMode.PAN_ARMING -> "单指捏合蓄力..."
+                            GestureMode.PANNING -> "单指拖动中"
+                            GestureMode.ZOOM_ARMING -> "双手捏合蓄力..."
+                            GestureMode.ZOOMING -> "双指缩放/平移中"
+                            GestureMode.FIST_ARMING -> "五指攥拳蓄力..."
+                        }
                     }
                     tvDebug.text = "手:${hands.size} 捏:$p0/$p1 | $drvText"
                 }
@@ -122,6 +147,30 @@ class FloatingGestureService : LifecycleService() {
         )
 
         startCamera()
+    }
+
+    private fun handleGestureEvent(event: GestureEvent) {
+        val (commandValue, uiLabel) = when (event) {
+            GestureEvent.SWIPE_LEFT_PREV_PAGE -> CMD_PAGE_PREV to "广播: 上一页 (PAGE_PREV)"
+            GestureEvent.SWIPE_RIGHT_NEXT_PAGE -> CMD_PAGE_NEXT to "广播: 下一页 (PAGE_NEXT)"
+            GestureEvent.FIST_ZOOM_MIN -> CMD_ZOOM_MIN to "广播: 缩放到最小 (ZOOM_MIN)"
+            GestureEvent.NONE -> return
+        }
+
+        val intent = Intent(ACTION_GESTURE_COMMAND).apply {
+            setPackage(TARGET_WHITEBOARD_PACKAGE)
+            addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+            putExtra(EXTRA_COMMAND, commandValue)
+            putExtra(EXTRA_TIMESTAMP, System.currentTimeMillis())
+            putExtra(EXTRA_SOURCE, packageName)
+        }
+        sendBroadcast(intent)
+        bannerText = uiLabel
+        bannerUntilMs = SystemClock.uptimeMillis() + 1200L
+        Log.i(
+            TAG,
+            "[BROADCAST] action=$ACTION_GESTURE_COMMAND target=$TARGET_WHITEBOARD_PACKAGE command=$commandValue"
+        )
     }
 
     private fun setHudVisibleOnMain(visible: Boolean) {
