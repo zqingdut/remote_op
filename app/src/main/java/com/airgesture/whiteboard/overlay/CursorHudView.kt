@@ -40,10 +40,10 @@ class CursorHudView(context: Context) : View(context) {
                 fillPaint.color = Color.argb(90, 33, 150, 243)
                 val cx = command.x0 * width
                 val cy = command.y0 * height
-                canvas.drawCircle(cx, cy, 22f, fillPaint)
-                canvas.drawCircle(cx, cy, 22f, ringPaint)
+                canvas.drawCircle(cx, cy, 20f, fillPaint)
+                canvas.drawCircle(cx, cy, 20f, ringPaint)
             }
-            GestureMode.PAN_ARMING, GestureMode.ZOOM_ARMING -> {
+            GestureMode.ZOOM_ARMING -> {
                 ringPaint.color = Color.argb(230, 255, 193, 7)
                 val cx = command.x0 * width
                 val cy = command.y0 * height
@@ -54,16 +54,8 @@ class CursorHudView(context: Context) : View(context) {
                 fillPaint.color = Color.argb(110, 244, 67, 54)
                 val cx = command.x0 * width
                 val cy = command.y0 * height
-                canvas.drawCircle(cx, cy, 26f, fillPaint)
-                canvas.drawCircle(cx, cy, 34f, ringPaint)
-            }
-            GestureMode.PANNING -> {
-                ringPaint.color = Color.argb(240, 76, 175, 80)
-                fillPaint.color = Color.argb(140, 76, 175, 80)
-                val cx = command.x0 * width
-                val cy = command.y0 * height
-                canvas.drawCircle(cx, cy, 18f, fillPaint)
-                canvas.drawCircle(cx, cy, 28f, ringPaint)
+                canvas.drawCircle(cx, cy, 24f, fillPaint)
+                canvas.drawCircle(cx, cy, 32f, ringPaint)
             }
             GestureMode.ZOOMING -> {
                 val x0 = command.x0 * width
@@ -73,10 +65,10 @@ class CursorHudView(context: Context) : View(context) {
                 canvas.drawLine(x0, y0, x1, y1, linePaint)
                 ringPaint.color = Color.argb(240, 33, 150, 243)
                 fillPaint.color = Color.argb(150, 33, 150, 243)
-                canvas.drawCircle(x0, y0, 20f, fillPaint)
-                canvas.drawCircle(x0, y0, 28f, ringPaint)
-                canvas.drawCircle(x1, y1, 20f, fillPaint)
-                canvas.drawCircle(x1, y1, 28f, ringPaint)
+                canvas.drawCircle(x0, y0, 18f, fillPaint)
+                canvas.drawCircle(x0, y0, 26f, ringPaint)
+                canvas.drawCircle(x1, y1, 18f, fillPaint)
+                canvas.drawCircle(x1, y1, 26f, ringPaint)
             }
         }
     }

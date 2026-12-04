@@ -94,7 +94,7 @@ class FloatingGestureService : LifecycleService() {
 
         handTracker = HandTracker(
             context = this,
-            onHandsDetected = { hands, ts ->
+            onHandsDetected = { hands, ts, speakerLocked ->
                 if (!injectionEnabled) {
                     if (lastDispatchedPointerCount > 0) {
                         touchInjector.releaseAll()
@@ -106,12 +106,10 @@ class FloatingGestureService : LifecycleService() {
 
                 val cmd = stateMachine.process(hands, ts)
 
-                // Handle discrete gesture broadcast events
                 if (cmd.event != GestureEvent.NONE) {
                     handleGestureEvent(cmd.event)
                 }
 
-                // Detach full-screen HUD during active uinput touch injection or fling swipe
                 val nowUptime = SystemClock.uptimeMillis()
                 val showHud = (cmd.pointerCount == 0 && cmd.mode != GestureMode.IDLE && nowUptime >= swipeHudSuppressUntilMs)
                 setHudVisibleOnMain(showHud)
@@ -121,9 +119,8 @@ class FloatingGestureService : LifecycleService() {
 
                 dispatchToDriver(cmd)
 
-                val p0 = hands.getOrNull(0)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
-                val p1 = hands.getOrNull(1)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
                 val drvText = if (touchInjector.isReady) "OK tx:${touchInjector.getTxFrameCount()}" else "ERR(${touchInjector.getLastErrno()})"
+                val lockTag = if (speakerLocked) "锁人" else "全画"
                 val nowMs = SystemClock.uptimeMillis()
 
                 panelView.post {
@@ -133,15 +130,13 @@ class FloatingGestureService : LifecycleService() {
                     } else {
                         when (cmd.mode) {
                             GestureMode.IDLE -> "等待手势..."
-                            GestureMode.HOVER -> "悬停 / 挥掌翻页就绪"
-                            GestureMode.PAN_ARMING -> "单指捏合蓄力..."
-                            GestureMode.PANNING -> "单指拖动中"
+                            GestureMode.HOVER -> "就绪: 挥掌翻页 / 攥拳 / 双手缩放"
                             GestureMode.ZOOM_ARMING -> "双手捏合蓄力..."
-                            GestureMode.ZOOMING -> "双指缩放/平移中"
+                            GestureMode.ZOOMING -> "双指缩放 + 平移中"
                             GestureMode.FIST_ARMING -> "五指攥拳蓄力..."
                         }
                     }
-                    tvDebug.text = "手:${hands.size} 捏:$p0/$p1 | $drvText"
+                    tvDebug.text = "$lockTag 手:${hands.size} | $drvText"
                 }
             },
             onError = { err ->
