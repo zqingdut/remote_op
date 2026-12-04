@@ -45,6 +45,7 @@ class FloatingGestureService : LifecycleService() {
     private lateinit var windowManager: WindowManager
     private lateinit var panelView: View
     private lateinit var hudView: CursorHudView
+    private lateinit var hudParams: WindowManager.LayoutParams
     private lateinit var tvStatus: TextView
     private lateinit var tvDebug: TextView
     private lateinit var btnToggle: Button
@@ -58,6 +59,7 @@ class FloatingGestureService : LifecycleService() {
     @Volatile
     private var injectionEnabled = true
     private var lastDispatchedPointerCount = 0
+    private var hudAttached = false
 
     override fun onCreate() {
         super.onCreate()
@@ -80,13 +82,22 @@ class FloatingGestureService : LifecycleService() {
                         touchInjector.releaseAll()
                         lastDispatchedPointerCount = 0
                     }
-                    hudView.updateCommand(TouchCommand(GestureMode.IDLE, 0))
+                    setHudVisibleOnMain(false)
                     return@HandTracker
                 }
 
                 val cmd = stateMachine.process(hands, ts)
+
+                // CRITICAL for Android 12+ Untrusted Touch Blocking:
+                // Detach full-screen HUD before/during active touch injection (PANNING/ZOOMING)
+                // so ZERO overlay window obscures the target whiteboard app (obscuring opacity = 0.00).
+                val showHud = (cmd.pointerCount == 0 && cmd.mode != GestureMode.IDLE)
+                setHudVisibleOnMain(showHud)
+                if (showHud) {
+                    hudView.updateCommand(cmd)
+                }
+
                 dispatchToDriver(cmd)
-                hudView.updateCommand(cmd)
 
                 val p0 = hands.getOrNull(0)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
                 val p1 = hands.getOrNull(1)?.pinchRatio?.let { "%.2f".format(it) } ?: "-"
@@ -112,6 +123,26 @@ class FloatingGestureService : LifecycleService() {
         startCamera()
     }
 
+    private fun setHudVisibleOnMain(visible: Boolean) {
+        panelView.post {
+            if (visible && !hudAttached) {
+                try {
+                    windowManager.addView(hudView, hudParams)
+                    hudAttached = true
+                } catch (e: Exception) {
+                    Log.w(TAG, "[HUD] addView failed: ${e.message}")
+                }
+            } else if (!visible && hudAttached) {
+                try {
+                    windowManager.removeViewImmediate(hudView)
+                    hudAttached = false
+                } catch (e: Exception) {
+                    Log.w(TAG, "[HUD] removeView failed: ${e.message}")
+                }
+            }
+        }
+    }
+
     private fun dispatchToDriver(cmd: TouchCommand) {
         if (cmd.pointerCount != lastDispatchedPointerCount) {
             Log.i(
@@ -127,16 +158,19 @@ class FloatingGestureService : LifecycleService() {
         }
     }
 
-    private fun setupHudOverlay() {
-        hudView = CursorHudView(this)
-        val maxAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    private fun getSafeOverlayAlpha(): Float {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val im = getSystemService(android.hardware.input.InputManager::class.java)
             (im?.maximumObscuringOpacityForTouch ?: 0.8f) - 0.05f
         } else {
             0.75f
         }.coerceIn(0.1f, 0.75f)
+    }
 
-        val params = WindowManager.LayoutParams(
+    private fun setupHudOverlay() {
+        hudView = CursorHudView(this)
+        val safeAlpha = getSafeOverlayAlpha()
+        hudParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -145,12 +179,9 @@ class FloatingGestureService : LifecycleService() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            // Required on Android 12+: overlay alpha must stay <= maximumObscuringOpacityForTouch (0.80)
-            // or InputDispatcher drops all pass-through touch events as untrusted touches.
-            alpha = maxAlpha
+            alpha = safeAlpha
         }
-        Log.i(TAG, "[HUD] Added pass-through HUD overlay with alpha=$maxAlpha")
-        windowManager.addView(hudView, params)
+        Log.i(TAG, "[HUD] Configured dynamic pass-through HUD (alpha=$safeAlpha, auto-detach on touch)")
     }
 
     private fun setupFloatingPanel() {
@@ -161,6 +192,7 @@ class FloatingGestureService : LifecycleService() {
         previewView = panelView.findViewById(R.id.preview_view)
         val btnClose: Button = panelView.findViewById(R.id.btn_close)
 
+        val safeAlpha = getSafeOverlayAlpha()
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -171,6 +203,7 @@ class FloatingGestureService : LifecycleService() {
             gravity = Gravity.TOP or Gravity.END
             x = 24
             y = 80
+            alpha = safeAlpha
         }
 
         var initX = 0
@@ -203,6 +236,7 @@ class FloatingGestureService : LifecycleService() {
                 stateMachine.reset()
                 touchInjector.releaseAll()
                 lastDispatchedPointerCount = 0
+                setHudVisibleOnMain(false)
             }
             btnToggle.text = if (injectionEnabled) "暂停" else "恢复"
         }
@@ -222,7 +256,6 @@ class FloatingGestureService : LifecycleService() {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
-            // 720p analysis stream improves far-field hand landmark stability significantly
             val resolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
@@ -275,7 +308,12 @@ class FloatingGestureService : LifecycleService() {
         touchInjector.stop()
         cameraExecutor.shutdown()
         if (::panelView.isInitialized) windowManager.removeView(panelView)
-        if (::hudView.isInitialized) windowManager.removeView(hudView)
+        if (hudAttached) {
+            try {
+                windowManager.removeViewImmediate(hudView)
+            } catch (_: Exception) {}
+            hudAttached = false
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
